@@ -675,7 +675,9 @@ void OpenFadePositions()
          MqlTradeResult cancelRes = {};
          cancelReq.action = TRADE_ACTION_REMOVE;
          cancelReq.order = g_PendingOrder1;
-         OrderSend(cancelReq, cancelRes);
+         bool cancelSent = OrderSend(cancelReq, cancelRes);
+         if(!cancelSent || !IsTradeRetcodeSuccess(cancelRes.retcode))
+            Print("Failed to rollback pending order 1 after order 2 failure, retcode: ", cancelRes.retcode);
       }
       g_PendingOrder1 = 0;
       return;
