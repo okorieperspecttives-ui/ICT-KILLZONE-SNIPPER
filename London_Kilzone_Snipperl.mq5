@@ -64,126 +64,8 @@ double   g_TargetPrice          = 0.0;
 ulong    g_Ticket1 = 0;             // ticket of first position
 ulong    g_Ticket2 = 0;             // ticket of second position
 bool     g_PartialClosed = false;   // true after first partial close
-bool     g_OrdersPlaced = false;    // true after limit orders are submitted
-
-ulong    g_PendingOrder1 = 0;       // first pending order ticket
-ulong    g_PendingOrder2 = 0;       // second pending order ticket
 
 int      g_FadeDirection = 0;       // 1 = BUY, -1 = SELL (from breakout)
-
-datetime g_LastTrailBarTime = 0;    // guard trailing logic when configured new-bar only
-
-bool IsTradeRetcodeSuccess(uint retcode)
-{
-   return (retcode == TRADE_RETCODE_DONE || retcode == TRADE_RETCODE_PLACED);
-}
-
-void ResetTradeStateForNewDay()
-{
-   g_BreakoutDetected   = false;
-   g_BreakoutType       = 0;
-   g_BreakoutCandleTime = 0;
-   g_EntryPrice         = 0.0;
-   g_InitialRisk        = 0.0;
-   g_TargetPrice        = 0.0;
-   g_FadeDirection      = 0;
-   g_Ticket1            = 0;
-   g_Ticket2            = 0;
-   g_PartialClosed      = false;
-   g_OrdersPlaced       = false;
-   g_PendingOrder1      = 0;
-   g_PendingOrder2      = 0;
-}
-
-int CountPendingOrders()
-{
-   int count = 0;
-   int total = OrdersTotal();
-   for(int i = 0; i < total; i++)
-   {
-      ulong ticket = OrderGetTicket(i);
-      if(ticket == 0 || !OrderSelect(ticket))
-         continue;
-
-      long magic = OrderGetInteger(ORDER_MAGIC);
-      string symbol = OrderGetString(ORDER_SYMBOL);
-      ENUM_ORDER_STATE state = (ENUM_ORDER_STATE)OrderGetInteger(ORDER_STATE);
-      if(magic == InpMagicNumber && symbol == _Symbol &&
-         (state == ORDER_STATE_PLACED || state == ORDER_STATE_PARTIAL))
-      {
-         count++;
-      }
-   }
-   return count;
-}
-
-void CancelAllPendingOrdersForSymbol()
-{
-   int total = OrdersTotal();
-   for(int i = total - 1; i >= 0; i--)
-   {
-      ulong ticket = OrderGetTicket(i);
-      if(ticket == 0 || !OrderSelect(ticket))
-         continue;
-
-      long magic = OrderGetInteger(ORDER_MAGIC);
-      string symbol = OrderGetString(ORDER_SYMBOL);
-      ENUM_ORDER_STATE state = (ENUM_ORDER_STATE)OrderGetInteger(ORDER_STATE);
-      if(magic != InpMagicNumber || symbol != _Symbol)
-         continue;
-      if(state != ORDER_STATE_PLACED && state != ORDER_STATE_PARTIAL)
-         continue;
-
-      MqlTradeRequest req = {};
-      MqlTradeResult  res = {};
-      req.action = TRADE_ACTION_REMOVE;
-      req.order = ticket;
-
-      if(!OrderSend(req, res) || !IsTradeRetcodeSuccess(res.retcode))
-         Print("Failed to remove pending order: ", ticket, " retcode: ", res.retcode);
-   }
-
-   g_PendingOrder1 = 0;
-   g_PendingOrder2 = 0;
-}
-
-void RefreshTrackedTickets()
-{
-   g_Ticket1 = 0;
-   g_Ticket2 = 0;
-
-   datetime oldest = LONG_MAX;
-   datetime newest = 0;
-
-   int total = PositionsTotal();
-   for(int i = 0; i < total; i++)
-   {
-      ulong tk = PositionGetTicket(i);
-      if(!PositionSelectByTicket(tk))
-         continue;
-
-      long magic = PositionGetInteger(POSITION_MAGIC);
-      string symbol;
-      PositionGetString(POSITION_SYMBOL, symbol);
-      if(magic != InpMagicNumber || symbol != _Symbol)
-         continue;
-
-      datetime t = (datetime)PositionGetInteger(POSITION_TIME);
-      if(t < oldest)
-      {
-         oldest = t;
-         g_Ticket1 = tk;
-      }
-      if(t > newest)
-      {
-         newest = t;
-         g_Ticket2 = tk;
-      }
-   }
-
-   if(g_Ticket1 == g_Ticket2)
-      g_Ticket2 = 0;
-}
 
 
 //+------------------------------------------------------------------+
@@ -234,9 +116,8 @@ datetime GetNYTime(datetime serverTime = 0)
 {
    if(serverTime == 0) serverTime = TimeCurrent();
 
-   int dynamicOffset = GetServerToNY_OffsetHours(serverTime);
-   if(dynamicOffset != g_ServerToNY_Offset)
-      g_ServerToNY_Offset = dynamicOffset;
+   if(g_ServerToNY_Offset == 0)
+      g_ServerToNY_Offset = GetServerToNY_OffsetHours(serverTime);
 
    return serverTime - g_ServerToNY_Offset * 3600;
 }
@@ -274,8 +155,6 @@ bool CheckNewNYDayAndReset()
       g_LastNYMidnight  = thisNYMidnight;
       g_RangeCalculated = false;
       g_HasTradedToday  = false;
-      ResetTradeStateForNewDay();
-      CancelAllPendingOrdersForSymbol();
       
       if(InpPrintDebug)
       {
@@ -578,7 +457,9 @@ void CheckForRangeBreakout()
                                  " → Fade direction: BUY");
       }
 
-      // Day lock is set only after successful order placement.
+      // Block any further setups today if configured
+      if(InpOneTradePerDay)
+         g_HasTradedToday = true;   // lock as soon as a valid breakout is seen
    }
 }
 
@@ -619,24 +500,20 @@ void HandleEndOfDayClose()
 
 void OpenFadePositions()
 {
-   if(!g_BreakoutDetected || g_BreakoutType == 0)
-      return;
-
-   RefreshTrackedTickets();
-
    int existing = CountOpenPositions();
-   int pending = CountPendingOrders();
-   if(existing > 0 || pending > 0 || g_OrdersPlaced)
+   if(existing > 0)
    {
       if(InpPrintDebug)
-         Print("Existing position/pending order with this magic on symbol, skipping new entry");
+         Print("Existing position(s) with this magic on symbol, skipping new entry");
       return;
    }
 
-   double lot = CalculateLotSize();
-   if(lot <= 0)
-      return;
+   if(g_Ticket1 > 0 || g_Ticket2 > 0) return;  // already entered
 
+   double lot = CalculateLotSize();
+   if(lot <= 0) return;
+
+   int direction = g_BreakoutType;  // 1 = up break → SELL, -1 = down break → BUY
    double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
    double spreadPips = (ask - bid) / GetPipSize();
@@ -656,22 +533,33 @@ void OpenFadePositions()
    }
 
    if(g_FadeDirection == 0)
+<<<<<<< HEAD
       g_FadeDirection = (g_BreakoutType == 1 ? -1 : 1);
 
    ENUM_ORDER_TYPE orderType = (g_FadeDirection == 1) ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
    double entry = (orderType == ORDER_TYPE_BUY) ? ask : bid;
    g_EntryPrice = NormalizeDouble(entry, _Digits);
+=======
+      g_FadeDirection = (direction == 1 ? -1 : 1);
+   ENUM_ORDER_TYPE orderType = (g_FadeDirection == 1) ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
+   double entry  = (orderType == ORDER_TYPE_BUY) ? ask : bid;
+>>>>>>> parent of c67a33a (Avoid inline OrderSend check warning in rollback path)
 
    double slDistance = g_RangeSize;
-   double sl = (g_FadeDirection == 1) ? (g_EntryPrice - slDistance) : (g_EntryPrice + slDistance);
+   double sl = (orderType == ORDER_TYPE_BUY) ? entry - slDistance : entry + slDistance;
 
-   g_InitialRisk = MathAbs(sl - g_EntryPrice);
-   if(g_InitialRisk <= 0.0)
-      return;
-
+<<<<<<< HEAD
    double tp1 = (g_FadeDirection == 1) ? (g_EntryPrice + g_InitialRisk) : (g_EntryPrice - g_InitialRisk);
    double tp2 = (g_FadeDirection == 1) ? (g_EntryPrice + 5.0 * g_InitialRisk) : (g_EntryPrice - 5.0 * g_InitialRisk);
    g_TargetPrice = NormalizeDouble(tp2, _Digits);
+=======
+   g_InitialRisk = MathAbs(sl - entry);
+   if(g_InitialRisk <= 0.0) return;
+   if(g_FadeDirection == 1)
+      g_TargetPrice = NormalizeDouble(entry + 5.0 * g_InitialRisk, _Digits);
+   else
+      g_TargetPrice = NormalizeDouble(entry - 5.0 * g_InitialRisk, _Digits);
+>>>>>>> parent of c67a33a (Avoid inline OrderSend check warning in rollback path)
 
    MqlTradeRequest request = {};
    MqlTradeResult result = {};
@@ -680,19 +568,36 @@ void OpenFadePositions()
    request.symbol    = _Symbol;
    request.volume    = lot;
    request.type      = orderType;
+<<<<<<< HEAD
    request.price     = g_EntryPrice;
    request.sl        = NormalizeDouble(sl, _Digits);
    request.tp        = NormalizeDouble(tp1, _Digits);
    request.deviation = 10;
    request.magic     = InpMagicNumber;
    request.comment   = "Fade Mkt 1R";
+=======
+   request.price     = entry;
+   request.sl        = NormalizeDouble(sl, _Digits);
+   request.tp        = 0;
+   request.deviation = 10;
+   request.magic     = InpMagicNumber;
+   request.comment   = "Fade Position 1";
+>>>>>>> parent of c67a33a (Avoid inline OrderSend check warning in rollback path)
 
-   if(!OrderSend(request, result) || !IsTradeRetcodeSuccess(result.retcode))
+   // Open first position
+   if(!OrderSend(request, result) || result.retcode != TRADE_RETCODE_DONE)
    {
       Print("Position 1 failed: ", result.retcode);
       return;
    }
+   g_Ticket1 = 0;
+   if(HistoryDealSelect(result.deal))
+      g_Ticket1 = (ulong)HistoryDealGetInteger(result.deal, DEAL_POSITION_ID);
+   if(g_Ticket1 == 0 && PositionSelect(_Symbol))
+      g_Ticket1 = (ulong)PositionGetInteger(POSITION_TICKET);
+   g_EntryPrice = entry;
 
+<<<<<<< HEAD
    g_Ticket1 = 0;
    if(HistoryDealSelect(result.deal))
       g_Ticket1 = (ulong)HistoryDealGetInteger(result.deal, DEAL_POSITION_ID);
@@ -731,23 +636,56 @@ void OpenFadePositions()
       g_Ticket2 = (ulong)HistoryDealGetInteger(result.deal, DEAL_POSITION_ID);
 
    RefreshTrackedTickets();
-   g_PartialClosed = false;
-   g_OrdersPlaced = true;
+=======
+   // Open second position (same params)
+   request.comment = "Fade Position 2";
+   if(!OrderSend(request, result) || result.retcode != TRADE_RETCODE_DONE)
+   {
+      Print("Position 2 failed: ", result.retcode);
+      return;
+   }
+   g_Ticket2 = 0;
+   if(HistoryDealSelect(result.deal))
+      g_Ticket2 = (ulong)HistoryDealGetInteger(result.deal, DEAL_POSITION_ID);
+   if(g_Ticket2 == 0)
+   {
+      // Fallback: choose most recent position for this magic & symbol not equal to Ticket1
+      int total = PositionsTotal();
+      datetime latest = 0;
+      for(int i = 0; i < total; i++)
+      {
+         ulong tk = PositionGetTicket(i);
+         if(!PositionSelectByTicket(tk)) continue;
+         long mg = PositionGetInteger(POSITION_MAGIC);
+         string sym; PositionGetString(POSITION_SYMBOL, sym);
+         datetime t = (datetime)PositionGetInteger(POSITION_TIME);
+         if(mg == InpMagicNumber && sym == _Symbol && tk != g_Ticket1 && t > latest)
+         { latest = t; g_Ticket2 = tk; }
+      }
+   }
 
-   if(InpOneTradePerDay)
-      g_HasTradedToday = true;
+>>>>>>> parent of c67a33a (Avoid inline OrderSend check warning in rollback path)
+   g_PartialClosed = false;
 
    if(InpPrintDebug)
+<<<<<<< HEAD
       Print("Opened two ", (g_FadeDirection == 1 ? "BUY" : "SELL"),
             " market trades | Entry: ", DoubleToString(g_EntryPrice, _Digits),
             " | SL (1R): ", DoubleToString(sl, _Digits),
             " | TP1 (1R): ", DoubleToString(tp1, _Digits),
             " | TP2 (5R): ", DoubleToString(tp2, _Digits));
+=======
+      Print("Opened two ", (direction == 1 ? "SELL" : "BUY"),
+            " positions | Entry: ", DoubleToString(entry, _Digits),
+            " | SL distance: ", DoubleToString(slDistance, _Digits));
+>>>>>>> parent of c67a33a (Avoid inline OrderSend check warning in rollback path)
 }
+
 
 
 void ManagePositions()
 {
+<<<<<<< HEAD
    static bool beTriggered = false;
 
    RefreshTrackedTickets();
@@ -760,13 +698,24 @@ void ManagePositions()
 
    // After opposite range edge breaks, move SL to breakeven(+buffer) once, then trail on next H1 bars.
    double oppositeLevel = (g_FadeDirection == 1) ? g_RangeHigh : g_RangeLow;
+=======
+   if(g_Ticket1 == 0 && g_Ticket2 == 0) return;
+
+   // Opposite level for partial close
+   double oppositeLevel = (g_FadeDirection == 1) ? g_RangeLow : g_RangeHigh;
+>>>>>>> parent of c67a33a (Avoid inline OrderSend check warning in rollback path)
 
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
    double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
    double currentPrice = (g_FadeDirection == 1) ? bid : ask;
 
+<<<<<<< HEAD
    bool brokeOpposite = (g_FadeDirection == 1 && currentPrice >= oppositeLevel) ||
                         (g_FadeDirection == -1 && currentPrice <= oppositeLevel);
+=======
+   bool hitOpposite = (g_FadeDirection == 1 && currentPrice <= oppositeLevel) ||
+                      (g_FadeDirection == -1 && currentPrice >= oppositeLevel);
+>>>>>>> parent of c67a33a (Avoid inline OrderSend check warning in rollback path)
 
    if(brokeOpposite && !beTriggered)
    {
@@ -843,11 +792,71 @@ void ManagePositions()
          trailReq.sl = NormalizeDouble(newSL, _Digits);
          trailReq.tp = PositionGetDouble(POSITION_TP);
 
+<<<<<<< HEAD
          bool trailSent = OrderSend(trailReq, trailRes);
          if(trailSent && IsTradeRetcodeSuccess(trailRes.retcode))
             Print("Ticket ", tk, " SL trailed to: ", DoubleToString(newSL, _Digits));
          else
             Print("Failed to trail SL for ticket ", tk, ", retcode: ", trailRes.retcode);
+=======
+         if(targetHit)
+         {
+            MqlTradeRequest closeReq = {};
+            MqlTradeResult closeRes = {};
+            closeReq.action = TRADE_ACTION_DEAL;
+            closeReq.position = g_Ticket2;
+            closeReq.symbol = _Symbol;
+            closeReq.volume = runnerVolume;
+            long posType2 = PositionGetInteger(POSITION_TYPE);
+            ENUM_ORDER_TYPE closeType2 = (posType2 == POSITION_TYPE_BUY) ? ORDER_TYPE_SELL : ORDER_TYPE_BUY;
+            closeReq.type = closeType2;
+            closeReq.price = (closeType2 == ORDER_TYPE_BUY) ? ask : bid;
+            closeReq.deviation = 10;
+
+            if(OrderSend(closeReq, closeRes) && closeRes.retcode == TRADE_RETCODE_DONE)
+            {
+               Print("Runner closed at 5R target - Ticket: ", g_Ticket2);
+               g_Ticket2 = 0;
+               return;
+            }
+            else
+            {
+               Print("Failed to close runner at 5R, retcode: ", closeRes.retcode);
+            }
+         }
+
+         double prevHigh = iHigh(_Symbol, PERIOD_H1, 1);
+         double prevLow  = iLow(_Symbol, PERIOD_H1, 1);
+         double newSL = runnerSL;
+
+        if(g_FadeDirection == 1)
+        {
+           if(runnerSL == 0.0 || prevLow > runnerSL) newSL = prevLow;    // BUY → raise to prior low
+        }
+        else if(g_FadeDirection == -1)
+        {
+           if(runnerSL == 0.0 || prevHigh < runnerSL) newSL = prevHigh;  // SELL → lower to prior high
+        }
+
+         if(newSL != runnerSL && newSL > 0.0)
+         {
+            MqlTradeRequest trailReq = {};
+            MqlTradeResult trailRes = {};
+            trailReq.action = TRADE_ACTION_SLTP;
+            trailReq.position = g_Ticket2;
+            trailReq.sl = NormalizeDouble(newSL, _Digits);
+            trailReq.tp = 0;
+
+            if(OrderSend(trailReq, trailRes) && trailRes.retcode == TRADE_RETCODE_DONE)
+            {
+               Print("Runner SL trailed to: ", DoubleToString(newSL, _Digits));
+            }
+            else
+            {
+               Print("Failed to trail runner SL, retcode: ", trailRes.retcode);
+            }
+         }
+>>>>>>> parent of c67a33a (Avoid inline OrderSend check warning in rollback path)
       }
    }
 }
@@ -924,7 +933,6 @@ void OnDeinit(const int reason)
    if(InpPrintDebug)
       Print("EA deinitialized. Reason: ", reason);
 
-   CancelAllPendingOrdersForSymbol();
    CloseAllPositionsForSymbol();
 
    ObjectDelete(0, "AsianRange_Box");
@@ -940,6 +948,7 @@ void OnTick()
 {
    static datetime lastBarTime = 0;
    datetime thisBarTime = iTime(_Symbol, PERIOD_H1, 0);
+<<<<<<< HEAD
    bool isNewBar = (thisBarTime != lastBarTime);
 
    // End-of-day risk policy first, then open-position management.
@@ -949,25 +958,35 @@ void OnTick()
    if(!isNewBar)
       return;
 
+=======
+   
+   // Only run logic when a new bar opens (previous bar just closed)
+   if(thisBarTime == lastBarTime) return;
+>>>>>>> parent of c67a33a (Avoid inline OrderSend check warning in rollback path)
    lastBarTime = thisBarTime;
-
+   
    // 1. Reset if new NY day
    CheckNewNYDayAndReset();
-
+   
    // 2. Calculate range if not yet done and period ended
    CalculateAsianRange();
-
+   
    // 3. Check if the just-closed candle was a killzone candle
-   datetime prevBarCloseTime = thisBarTime;
+   datetime prevBarCloseTime = thisBarTime;                    
    // open time of current bar = close time of previous
    g_InKillzoneWindow = IsKillzoneCandleClose(prevBarCloseTime);
-
-   // 4. Detect breakout and place limit orders immediately at close of breakout candle
+   
+   // 4. If we are in killzone and haven't traded yet → future step will check breakout here
+      // Detect breakout on the just-closed killzone candle
    CheckForRangeBreakout();
-   if(g_BreakoutDetected)
+      // If breakout detected but no positions yet → enter on next bar
+   if(g_BreakoutDetected && g_Ticket1 == 0 && g_Ticket2 == 0)
    {
       OpenFadePositions();
    }
+
+   // Monitor open positions
+   ManagePositions();
    
    if(InpPrintDebug && g_InKillzoneWindow && !g_HasTradedToday && g_RangeCalculated)
    {
