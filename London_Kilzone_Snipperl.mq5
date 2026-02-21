@@ -586,6 +586,8 @@ void CheckForRangeBreakout()
 
 void HandleEndOfDayClose()
 {
+   static datetime lastEODCloseNY = 0;
+
    datetime nyNow = GetNYTime();
    MqlDateTime ny;
    TimeToStruct(nyNow, ny);
@@ -598,7 +600,7 @@ void HandleEndOfDayClose()
    ny.sec = 0;
    datetime nyMidnight = StructToTime(ny);
 
-   if(g_LastEODCloseNY == nyMidnight)
+   if(lastEODCloseNY == nyMidnight)
       return;
 
    if(CountOpenPositions() > 0 || CountPendingOrders() > 0)
@@ -612,7 +614,7 @@ void HandleEndOfDayClose()
       g_OrdersPlaced = false;
    }
 
-   g_LastEODCloseNY = nyMidnight;
+   lastEODCloseNY = nyMidnight;
 }
 
 void OpenFadePositions()
@@ -656,8 +658,8 @@ void OpenFadePositions()
    if(g_FadeDirection == 0)
       g_FadeDirection = (g_BreakoutType == 1 ? -1 : 1);
 
-   ENUM_ORDER_TYPE orderType = (g_FadeDirection == 1) ? ORDER_TYPE_BUY_LIMIT : ORDER_TYPE_SELL_LIMIT;
-   double entry = (g_FadeDirection == 1) ? g_RangeLow : g_RangeHigh;
+   ENUM_ORDER_TYPE orderType = (g_FadeDirection == 1) ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
+   double entry = (orderType == ORDER_TYPE_BUY) ? ask : bid;
    g_EntryPrice = NormalizeDouble(entry, _Digits);
 
    double slDistance = g_RangeSize;
@@ -667,54 +669,68 @@ void OpenFadePositions()
    if(g_InitialRisk <= 0.0)
       return;
 
-   if(g_FadeDirection == 1)
-      g_TargetPrice = NormalizeDouble(g_EntryPrice + 5.0 * g_InitialRisk, _Digits);
-   else
-      g_TargetPrice = NormalizeDouble(g_EntryPrice - 5.0 * g_InitialRisk, _Digits);
+   double tp1 = (g_FadeDirection == 1) ? (g_EntryPrice + g_InitialRisk) : (g_EntryPrice - g_InitialRisk);
+   double tp2 = (g_FadeDirection == 1) ? (g_EntryPrice + 5.0 * g_InitialRisk) : (g_EntryPrice - 5.0 * g_InitialRisk);
+   g_TargetPrice = NormalizeDouble(tp2, _Digits);
 
    MqlTradeRequest request = {};
    MqlTradeResult result = {};
 
-   request.action      = TRADE_ACTION_PENDING;
-   request.symbol      = _Symbol;
-   request.volume      = lot;
-   request.type        = orderType;
-   request.price       = g_EntryPrice;
-   request.sl          = NormalizeDouble(sl, _Digits);
-   request.tp          = 0;
-   request.deviation   = 10;
-   request.magic       = InpMagicNumber;
-   request.type_time   = ORDER_TIME_DAY;
-   request.type_filling= ORDER_FILLING_RETURN;
-   request.comment     = "Fade Limit 1";
+   request.action    = TRADE_ACTION_DEAL;
+   request.symbol    = _Symbol;
+   request.volume    = lot;
+   request.type      = orderType;
+   request.price     = g_EntryPrice;
+   request.sl        = NormalizeDouble(sl, _Digits);
+   request.tp        = NormalizeDouble(tp1, _Digits);
+   request.deviation = 10;
+   request.magic     = InpMagicNumber;
+   request.comment   = "Fade Mkt 1R";
 
    if(!OrderSend(request, result) || !IsTradeRetcodeSuccess(result.retcode))
    {
-      Print("Pending order 1 failed: ", result.retcode);
+      Print("Position 1 failed: ", result.retcode);
       return;
    }
 
-   g_PendingOrder1 = result.order;
+   g_Ticket1 = 0;
+   if(HistoryDealSelect(result.deal))
+      g_Ticket1 = (ulong)HistoryDealGetInteger(result.deal, DEAL_POSITION_ID);
 
-   request.comment = "Fade Limit 2";
+   request.tp = NormalizeDouble(tp2, _Digits);
+   request.comment = "Fade Mkt 5R";
+
    if(!OrderSend(request, result) || !IsTradeRetcodeSuccess(result.retcode))
    {
-      Print("Pending order 2 failed: ", result.retcode);
-      if(g_PendingOrder1 > 0)
+      Print("Position 2 failed: ", result.retcode);
+
+      if(g_Ticket1 > 0 && PositionSelectByTicket(g_Ticket1))
       {
-         MqlTradeRequest cancelReq = {};
-         MqlTradeResult cancelRes = {};
-         cancelReq.action = TRADE_ACTION_REMOVE;
-         cancelReq.order = g_PendingOrder1;
-         bool cancelSent = OrderSend(cancelReq, cancelRes);
-         if(!cancelSent || !IsTradeRetcodeSuccess(cancelRes.retcode))
-            Print("Failed to rollback pending order 1 after order 2 failure, retcode: ", cancelRes.retcode);
+         MqlTradeRequest closeReq = {};
+         MqlTradeResult closeRes = {};
+         closeReq.action = TRADE_ACTION_DEAL;
+         closeReq.position = g_Ticket1;
+         closeReq.symbol = _Symbol;
+         closeReq.volume = PositionGetDouble(POSITION_VOLUME);
+         long posType = PositionGetInteger(POSITION_TYPE);
+         ENUM_ORDER_TYPE closeType = (posType == POSITION_TYPE_BUY) ? ORDER_TYPE_SELL : ORDER_TYPE_BUY;
+         closeReq.type = closeType;
+         closeReq.price = (closeType == ORDER_TYPE_BUY) ? ask : bid;
+         closeReq.deviation = 10;
+         bool closeSent = OrderSend(closeReq, closeRes);
+         if(!closeSent || !IsTradeRetcodeSuccess(closeRes.retcode))
+            Print("Failed to rollback position 1 after position 2 failure, retcode: ", closeRes.retcode);
       }
-      g_PendingOrder1 = 0;
+
+      g_Ticket1 = 0;
       return;
    }
 
-   g_PendingOrder2 = result.order;
+   g_Ticket2 = 0;
+   if(HistoryDealSelect(result.deal))
+      g_Ticket2 = (ulong)HistoryDealGetInteger(result.deal, DEAL_POSITION_ID);
+
+   RefreshTrackedTickets();
    g_PartialClosed = false;
    g_OrdersPlaced = true;
 
@@ -722,28 +738,37 @@ void OpenFadePositions()
       g_HasTradedToday = true;
 
    if(InpPrintDebug)
-      Print("Placed two ", (g_FadeDirection == 1 ? "BUY LIMIT" : "SELL LIMIT"),
-            " orders at range edge: ", DoubleToString(g_EntryPrice, _Digits),
-            " | SL distance: ", DoubleToString(slDistance, _Digits));
+      Print("Opened two ", (g_FadeDirection == 1 ? "BUY" : "SELL"),
+            " market trades | Entry: ", DoubleToString(g_EntryPrice, _Digits),
+            " | SL (1R): ", DoubleToString(sl, _Digits),
+            " | TP1 (1R): ", DoubleToString(tp1, _Digits),
+            " | TP2 (5R): ", DoubleToString(tp2, _Digits));
 }
 
 
 void ManagePositions()
 {
-   RefreshTrackedTickets();
-   if(g_Ticket1 == 0 && g_Ticket2 == 0) return;
+   static bool beTriggered = false;
 
-   // Opposite range edge for partial close
+   RefreshTrackedTickets();
+   if(g_Ticket1 == 0 && g_Ticket2 == 0)
+   {
+      g_OrdersPlaced = false;
+      beTriggered = false;
+      return;
+   }
+
+   // After opposite range edge breaks, move SL to breakeven(+buffer) once, then trail on next H1 bars.
    double oppositeLevel = (g_FadeDirection == 1) ? g_RangeHigh : g_RangeLow;
 
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
    double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
    double currentPrice = (g_FadeDirection == 1) ? bid : ask;
 
-   bool hitOpposite = (g_FadeDirection == 1 && currentPrice >= oppositeLevel) ||
-                      (g_FadeDirection == -1 && currentPrice <= oppositeLevel);
+   bool brokeOpposite = (g_FadeDirection == 1 && currentPrice >= oppositeLevel) ||
+                        (g_FadeDirection == -1 && currentPrice <= oppositeLevel);
 
-   if(brokeOpposite && !g_BETriggered)
+   if(brokeOpposite && !beTriggered)
    {
       double buf = InpBE_Buffer_Pips * GetPipSize();
       double beSL = (g_FadeDirection == 1) ? (g_EntryPrice + buf) : (g_EntryPrice - buf);
@@ -767,13 +792,13 @@ void ManagePositions()
             Print("Failed to move SL to BE for ticket ", tk, " retcode: ", modRes.retcode);
       }
 
-      g_BETriggered = true;
+      beTriggered = true;
 
       if(InpPrintDebug)
          Print("Opposite range edge broken. SL moved to breakeven+buffer and hourly trailing armed.");
    }
 
-   if(!g_BETriggered)
+   if(!beTriggered)
       return;
 
    bool allowTrail = true;
@@ -811,84 +836,18 @@ void ManagePositions()
 
       if(newSL != runnerSL && newSL > 0.0)
       {
-         double runnerVolume = PositionGetDouble(POSITION_VOLUME);
-         double runnerSL     = PositionGetDouble(POSITION_SL);
+         MqlTradeRequest trailReq = {};
+         MqlTradeResult trailRes = {};
+         trailReq.action = TRADE_ACTION_SLTP;
+         trailReq.position = tk;
+         trailReq.sl = NormalizeDouble(newSL, _Digits);
+         trailReq.tp = PositionGetDouble(POSITION_TP);
 
-         bool targetHit = false;
-        if(g_TargetPrice > 0.0)
-        {
-           if(g_FadeDirection == 1 && currentPrice >= g_TargetPrice) targetHit = true;
-           if(g_FadeDirection == -1 && currentPrice <= g_TargetPrice) targetHit = true;
-        }
-
-         if(targetHit)
-         {
-            MqlTradeRequest closeReq = {};
-            MqlTradeResult closeRes = {};
-            closeReq.action = TRADE_ACTION_DEAL;
-            closeReq.position = g_Ticket2;
-            closeReq.symbol = _Symbol;
-            closeReq.volume = runnerVolume;
-            long posType2 = PositionGetInteger(POSITION_TYPE);
-            ENUM_ORDER_TYPE closeType2 = (posType2 == POSITION_TYPE_BUY) ? ORDER_TYPE_SELL : ORDER_TYPE_BUY;
-            closeReq.type = closeType2;
-            closeReq.price = (closeType2 == ORDER_TYPE_BUY) ? ask : bid;
-            closeReq.deviation = 10;
-
-            if(OrderSend(closeReq, closeRes) && closeRes.retcode == TRADE_RETCODE_DONE)
-            {
-               Print("Runner closed at 5R target - Ticket: ", g_Ticket2);
-               g_Ticket2 = 0;
-               return;
-            }
-            else
-            {
-               Print("Failed to close runner at 5R, retcode: ", closeRes.retcode);
-            }
-         }
-
-         bool allowTrail = true;
-         if(InpTrailOnNewBarOnly)
-         {
-            datetime currentBarTime = iTime(_Symbol, PERIOD_H1, 0);
-            allowTrail = (currentBarTime != g_LastTrailBarTime);
-            if(allowTrail) g_LastTrailBarTime = currentBarTime;
-         }
-
-         if(!allowTrail)
-            return;
-
-         double prevHigh = iHigh(_Symbol, PERIOD_H1, 1);
-         double prevLow  = iLow(_Symbol, PERIOD_H1, 1);
-         double newSL = runnerSL;
-
-        if(g_FadeDirection == 1)
-        {
-           if(runnerSL == 0.0 || prevLow > runnerSL) newSL = prevLow;    // BUY → raise to prior low
-        }
-        else if(g_FadeDirection == -1)
-        {
-           if(runnerSL == 0.0 || prevHigh < runnerSL) newSL = prevHigh;  // SELL → lower to prior high
-        }
-
-         if(newSL != runnerSL && newSL > 0.0)
-         {
-            MqlTradeRequest trailReq = {};
-            MqlTradeResult trailRes = {};
-            trailReq.action = TRADE_ACTION_SLTP;
-            trailReq.position = g_Ticket2;
-            trailReq.sl = NormalizeDouble(newSL, _Digits);
-            trailReq.tp = 0;
-
-            if(OrderSend(trailReq, trailRes) && trailRes.retcode == TRADE_RETCODE_DONE)
-            {
-               Print("Runner SL trailed to: ", DoubleToString(newSL, _Digits));
-            }
-            else
-            {
-               Print("Failed to trail runner SL, retcode: ", trailRes.retcode);
-            }
-         }
+         bool trailSent = OrderSend(trailReq, trailRes);
+         if(trailSent && IsTradeRetcodeSuccess(trailRes.retcode))
+            Print("Ticket ", tk, " SL trailed to: ", DoubleToString(newSL, _Digits));
+         else
+            Print("Failed to trail SL for ticket ", tk, ", retcode: ", trailRes.retcode);
       }
    }
 }
@@ -983,7 +942,8 @@ void OnTick()
    datetime thisBarTime = iTime(_Symbol, PERIOD_H1, 0);
    bool isNewBar = (thisBarTime != lastBarTime);
 
-   // Monitor open positions every tick; trailing mode decides if SL moves intra-bar.
+   // End-of-day risk policy first, then open-position management.
+   HandleEndOfDayClose();
    ManagePositions();
 
    if(!isNewBar)
