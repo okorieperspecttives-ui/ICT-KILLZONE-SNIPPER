@@ -12,7 +12,7 @@
 input int      InpMagicNumber       = 202510;     // Unique magic number
 
 // --- Time & Session Handling
-input int      InpBrokerGMTOffset   = 3;          // Broker GMT offset in winter (e.g. 2 or 3)
+input int      InpBrokerGMTOffset   = 2;          // Broker GMT offset in winter (e.g. 2 or 3)
 input bool     InpUseDST            = true;       // Automatically adjust +1 hour for DST
 input bool     InpUseManualNYOffset = false;      // If true → use InpManualNYOffset instead
 input int      InpManualNYOffset    = 7;          // Direct server-to-NY hours difference (common values: 7 or 8)
